@@ -1,0 +1,13 @@
+[build-system]
+requires = ["setuptools>=64", "wheel", "torch>=2.0.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "memart"
+version = "0.1.0"
+description = "Memory Augmented Generation for vLLM"
+requires-python = ">=3.8"
+dependencies = [
+    "torch>=2.0.0",
+]
+
