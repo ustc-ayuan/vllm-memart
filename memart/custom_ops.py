@@ -78,5 +78,84 @@ def compute_aabb(key_cache: torch.Tensor, out: Optional[torch.Tensor] = None) ->
     
     return out
 
-__all__ = ["memart_add_scale","compute_aabb"]
+def compute_mip(query: torch.Tensor, key_summary: torch.Tensor, out: Optional[torch.Tensor] = None) -> torch.Tensor:
+    """
+    计算 Query 和 Key Block Summary 的最大内积 (Upper Bound Score)。
+    支持 GQA (Group Query Attention).
+
+    Args:
+        query: [query_len, 1, q_num_heads, head_dim]
+        key_summary: [num_blocks, 2, k_num_heads, head_dim] (AABB: index 0 is min, 1 is max)
+        out: (Optional) [query_len, q_num_heads, num_blocks]
+
+    Returns:
+        out tensor
+    """
+    if not _memart_ops_available:
+        raise RuntimeError("MemArt ops not compiled.")
+
+    # Shape Unpacking
+    q_len, _, q_heads, head_dim = query.shape
+    n_blocks, _, k_heads, k_dim = key_summary.shape
+
+    # Validation
+    if head_dim != k_dim:
+        raise ValueError(f"Head dim mismatch: Query {head_dim}, Key {k_dim}")
+    if q_heads % k_heads != 0:
+        raise ValueError(f"GQA mismatch: q_heads ({q_heads}) must be multiple of k_heads ({k_heads})")
+
+    # Output Shape: [query_len, q_num_heads, num_blocks]
+    # 我们按照 Attention 的习惯，把 batch/head 放在前面，blocks 放在最后
+    target_shape = (q_len, q_heads, n_blocks)
+
+    if out is None:
+        out = torch.empty(target_shape, dtype=query.dtype, device=query.device)
+    else:
+        if out.shape != target_shape:
+            raise ValueError(f"Output shape mismatch. Expected {target_shape}, got {out.shape}")
+
+    torch.ops.memart_ops.compute_mip(out, query, key_summary)
+    
+    return out
+
+def select_topk_blocks(scores: torch.Tensor, k: int) -> torch.Tensor:
+    """
+    根据 MIP Scores 选择 TopK 的 Block Indices.
+    
+    Logic:
+      1. Softmax(scores, dim=-1)  -> Normalize over blocks
+      2. Max(dim=0, dim=1)        -> Aggregate over Query & Heads
+      3. TopK                     -> Select indices
+      
+    Args:
+        scores: [query_len, q_num_heads, num_blocks] (Raw MIP scores)
+        k: int
+        
+    Returns:
+        indices: [k] (Int64 Tensor)
+    """
+    if not _memart_ops_available:
+        # Fallback (纯 PyTorch 实现)
+        assert False, "select_topk_blocks Not implemented, please run `python setup.py build_ext --inplace`."
+        probs = torch.softmax(scores, dim=-1)
+        flat_probs = probs.view(-1, scores.shape[-1]) # [Q*H, B]
+        agg_scores = flat_probs.max(dim=0).values     # [B]
+        return torch.topk(agg_scores, k=k).indices
+
+    # 1. Softmax (使用 PyTorch 高度优化的实现)
+    # 注意: dim=-1 是 num_blocks
+    probs = torch.softmax(scores, dim=-1) 
+    
+    # 2. Custom Reduce Max
+    # Input: [Q, H, B], Output: [B]
+    num_blocks = scores.shape[-1]
+    
+    agg_scores = torch.empty((num_blocks,), dtype=torch.float32, device=scores.device)
+    
+    torch.ops.memart_ops.reduce_max_blocks(agg_scores, probs)
+    
+    # 3. TopK
+    return torch.topk(agg_scores, k=k).indices
+
+__all__ = ["memart_add_scale","compute_aabb","compute_mip", "select_topk_blocks"]
 
